@@ -68,10 +68,32 @@ PROJECTION_COHORTS = [(2030, '2025 to 2030'),
                       (2090, '2081 to 2090'), 
                       (2100, '2091 to 2100')]
 
-BUILDING_OUTPUT_COLUMNS = ['Parameter', 'Region_lv1', 'Region_lv2', 'Type_lv1', 'Type_lv2', 'Ownership', 'Occupancy', 'Cohort', 'Density', 'Year_from', 'Year_to', 'Year', 'Unit', 'Value']
-
-# Appliances whose stock is reduced by appliance-sharing measures
+# Appliances reduced by 'Appliance Sharing' and 'Extended Appliance Sharing'
 LAUNDRY_APPLIANCES = ['Washing Machine', 'Tumble Dryer']
+EXTENDED_SHARING_APPLIANCES = ['Fridge', 'Freezer', 'Dishwasher', 'TV']
+
+# Owners counted as public (incl. limited-profit housing associations); all others are private
+LPHA = 'Limited-profit'
+PUBLIC_OWNERS = ['Limited-profit', 'Municipalities', 'Laender', 'Federal state', 'Other public bodies']
+# Construction period whose ownership mix is used for new construction in the Baseline
+RECENT_COHORT = '2016 or later'
+
+# New construction on unbuilt land or by densification (apartment buildings in urban centres only);
+# MISO2 end use of densification: e.g. build_r_apb_tr_d
+NEW_LAND, DENSIFICATION = 'Unbuilt land', 'Densification'
+DENSIFICATION_TYPES = ['R_APB']
+URBAN_REGIONS = ['Urban centre (large)', 'Urban centre (medium)', 'Urban centre (small)']
+DENSIFICATION_SUFFIX = '_d'
+
+# Non-residential building types in ACeDC (Statistik Austria, Registerzählung 2011) -> SPIN type
+ACEDC_NR_TYPES = {
+    'Hotels und ähnliche Gebäude':                 'NR_hotels',
+    'Bürogebäude':                                 'NR_office',
+    'Groß- und Einzelhandelsgebäude':              'NR_retail',
+    'Gebäude des Verkehrs- und Nachrichtenwesens': 'NR_trafcom',
+    'Industrie- und Lagergebäude':                 'NR_indust',
+    'Gebäude für Kultur- und Freizeitzwecke':      'NR_public',     # ... sowie des Bildungs- und Gesundheitswesens
+}
 
 #%% Mobility
 
@@ -159,15 +181,15 @@ INFRA_TO_TRAFFIC = {
 INFRA_MODE_GROUP = {k: ('Road' if v is _ROAD else 'Railway' if v is _RAIL else 'Subway/tram')
                     for k, v in INFRA_TO_TRAFFIC.items()}
 
+# Road infrastructure affected by 'Road Network Growth'
+ROAD_NETWORK = [k for k, v in INFRA_TO_TRAFFIC.items() if v is _ROAD]
+
 # Infrastructure that follows the vehicle fleet of a fuel type
 INFRA_FUEL_LINK = {'charging_station': ['Electric'], 'gas_station_building': ['Fossil', 'Hybrid']}
-# vehicles that use charging / fuelling stations (road motor vehicles; not bikes, trains, trams)
+# Vehicles that use charging / fuelling stations
 STATION_VEHICLES = ['Cars', 'Moped', 'Motorcycles', 'Buses', 'Trucks', 'Vehicles_other']
-FUELING_STATION_FLOOR = 0.3   # gas stations never fall below 30 % of base
 
-# ---------------------------------------------------------------------------
-# MISO2 end-use sectors
-# ---------------------------------------------------------------------------
+#%% MISO2 end uses
 
 BUILD_TO_MISO = {
     'R_SFH':                            'build_r_sfh', 
@@ -249,6 +271,10 @@ VEH_TO_MISO = {
     'Tram_car':                         'veh_tram_car',
     'Tram_train_electric':              'veh_tram_train_electric',
 }
+# Traction batteries: one per battery-electric / hybrid vehicle and e-bike, own end use <vehicle>_battery
+BATTERY_SUFFIX = '_battery'
+BATTERY_VEHICLES = [v for v in VEH_TO_MISO.values() if v.endswith(('_bev', '_hev')) or v == 'veh_e_bikes']
+
 INFRA_TO_MISO = {
     'motorway':                         'infra_motorway', 
     'motorway_bridge':                  'infra_motorway_bridge',
@@ -286,8 +312,7 @@ INFRA_TO_MISO = {
     'tram':                             'infra_tram',
 }
 
-# Operational energy of trains: end use -> (traffic series [billion pkm or tkm], vehicle types sharing that traffic).
-# Energy per train = energy per pkm (tkm) x traffic / number of these trains (data_operational_energy.xlsx)
+# Operational energy of trains: end use -> (traffic series, vehicle types sharing that traffic)
 TRAIN_TRAFFIC = {
     'veh_railway_passenger_train_electric': ('Railway', ['Railway_passenger_train_electric', 'Railway_passenger_train_fossil']),
     'veh_railway_passenger_train_fossil':   ('Railway', ['Railway_passenger_train_electric', 'Railway_passenger_train_fossil']),
@@ -314,8 +339,11 @@ POWERPLANT_TYPES = ['powerplants_coal',
                     'powerplants_hydro_ror',
                     'powerplants_hydro_storage']
 
-# Dummy stock for end uses that MISO2 cannot take as 0 (written in every year where SPIN has 0)
-STOCK_DUMMY = {'powerplants_geothermal': 0.00001}
+# Private parking built with new buildings (Stellplatzverpflichtung) -> MISO2 end use (m2)
+PARKING_TO_MISO = {'Surface': 'infra_parking_private_surface', 'Underground': 'infra_parking_private_underground'}
+
+# Dummy stock for end uses that MISO2 cannot take as 0
+STOCK_DUMMY = {'powerplants_geothermal': 0.00001, **dict.fromkeys(PARKING_TO_MISO.values(), 0.00001)}
 
 # MISO end use -> MISO2 cohort sector (for stock initialisation of non-buildings)
 ROAD_INFRA = {
@@ -360,13 +388,21 @@ MOTOR_VEHICLES = {
     'veh_trailer',
 }
 
+def vehicle_of_battery(end_use):
+    """'veh_car_bev_battery' -> 'veh_car_bev' (None for other end uses)."""
+    return end_use[:-len(BATTERY_SUFFIX)] if end_use.endswith(BATTERY_SUFFIX) else None
+
 def miso_cohort_sector(end_use):
-    """MISO2 cohort sector used to distribute a non-building end use over age cohorts."""
+    """MISO2 cohort sector for the age structure of a non-building end use (None: no base-year stock)."""
+    if end_use in PARKING_TO_MISO.values():
+        return None
+    if vehicle_of_battery(end_use):
+        end_use = vehicle_of_battery(end_use)
     if end_use.startswith('infra_'):
         return 'Roads' if end_use in ROAD_INFRA else 'Civil_engineering_except_roads'
     if end_use.startswith('veh_'):
         return 'Motor_vehicles_trailers_and_semi-trailers' if end_use in MOTOR_VEHICLES else 'Other_transport_equipment'
-    if end_use.startswith('hha_') or end_use in COOLING_TO_MISO.values():   # appliances, room air conditioners
+    if end_use.startswith('hha_') or end_use in COOLING_TO_MISO.values():
         return 'Electrical_equipment'
     if end_use.startswith('powerplants_'):
         return POWERPLANT_COHORT_SECTOR

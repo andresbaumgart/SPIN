@@ -3,16 +3,12 @@
 # Author: André Baumgart (BOKU/SEC), andre.baumgart@boku.ac.at
 # File: Operational energy use (MISO2_Energy_Operational: GJ per functional unit, energy carrier and year)
 
-GJ per functional unit (m2, appliance, vehicle, MW) and year, by energy carrier (data_operational_energy.xlsx):
-  'Operational energy'     fixed value per unit, e.g. lighting per m2, electricity per appliance,
-                           fuel per vehicle (= annual mileage x energy per vehicle-km). A row for 'build_r_sfh'
-                           applies to all end uses starting with 'build_r_sfh_' (_unr, _tr_his, _tr).
-  'Energy per pkm' / 'tkm' trains: energy per pkm (tkm) x modelled traffic / number of trains sharing it
-  'Energy carrier factor'  heating and cooling systems: modelled final energy per MW installed capacity
-                           x carrier input per GJ final energy (e.g. district heat -> biomass, gas, waste, ...)
-Vehicles: per-vehicle values x car mileage measures (km per vehicle). The MISO2 file gets GJ per functional unit
-and year (MISO2 multiplies by the function stock); the totals (GJ per FU x stock) are written to
-output/results/operational_energy.csv.
+GJ per functional unit and year by energy carrier (data_operational_energy.xlsx):
+  'Operational energy'     fixed value per unit (a row for 'build_r_sfh' applies to all 'build_r_sfh_' end uses);
+                           vehicles x car mileage measures
+  'Energy per pkm' / 'tkm' trains: x modelled traffic / number of trains
+  'Energy carrier factor'  heating and cooling: modelled final energy per MW x carrier share
+MISO2 multiplies by the function stock; totals go to output/results/operational_energy.csv.
 """
 
 from __future__ import annotations
@@ -104,7 +100,8 @@ def operational_energy(r, d: pd.DataFrame, end_uses, s: Settings) -> pd.DataFram
                                      x['Notes']))
     out = pd.DataFrame(rows, columns=['End_use_sector', 'Energy_carrier', 'Year', 'Value', 'Source', 'Notes'])
     missing = sorted(e for e in set(end_uses) - set(out['End_use_sector'])
-                     if not e.startswith(('infra_', 'powerplants_')))      # infrastructure / power plants: no operational energy
+                     if not e.startswith(('infra_', 'powerplants_')) and not e.endswith('_battery'))
+    # no operational energy: infrastructure, power plants, traction batteries (counted with the vehicle)
     if missing:
         log.warning('Operational energy: no data for %s (left out of MISO2_Energy_Operational)', missing)
     return out

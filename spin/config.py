@@ -27,10 +27,12 @@ FILES = {
     'degree_days':           'data_degree_days.xlsx',
     'operational_energy':    'data_operational_energy.xlsx',            # energy use per functional unit
     'installed_capacity':    'data_installed_capacity.xlsx',
+    'parking':               'data_parking_requirements.xlsx',          # Stellplatzverpflichtung (new buildings)
     'statcube':              ('StatCube/Floor_area', '*.csv', 'all'),   
     'household_size':        ('StatCube/Households', '*.xlsx', 'one'), 
     'glomis':                ('GLOMIS', '*.parquet', 'one'),
     'miso2_cohorts':         ('MISO2', '*.parquet', 'one'),
+    'acedc':                 ('ACeDC_Buildings', '*.xlsx', 'one'),     # non-residential floor area
 }
 
 # Setting name on the 'settings' sheet -> (attribute, default)
@@ -39,6 +41,7 @@ SETTINGS = {
     'Country code':               ('country_code',	'AUT'),
     'Base year':                  ('base_year', 	2024),
     'End year':                   ('end_year', 		2100),
+    'Population scenario':        ('population_scenario', 'Prognose 2023 Hauptvariante'),
     'Density factor "Under"':     ('density_under', 	0.80),
     'Density factor "and over"':  ('density_over', 	1.20),
     'Fuelling station minimum':   ('station_floor', 	0.3),
@@ -49,6 +52,11 @@ SETTINGS = {
     'Heating oversizing factor':  ('heating_oversizing', 1.2),
     'Heating system lifetime':    ('heating_lifetime', 	20),
     'Cooling demand scenario':    ('cooling_scenario', 	'WEM'),
+    'Densification as own MISO2 end use': ('densification_end_use', 'yes'),
+    'Baseline densification share': ('baseline_densification', 0.05),
+    'Densification potential':    ('densification_potential', 0.20),
+    'Densification rate':         ('densification_rate', 0.05),
+    'Non-residential floor area from ACeDC': ('acedc_non_residential', 'yes'),
 }
 
 
@@ -72,6 +80,9 @@ class Settings:
             setattr(self, attr, type(default)(value))
         # text settings may carry an explanation after the key word, e.g. 'WEM (with existing measures, ...)'
         self.cooling_scenario = re.split(r'[\s(–-]', self.cooling_scenario.strip(), maxsplit=1)[0]
+        yes = ('yes', 'y', 'x', 'true', '1')
+        self.densification_end_use = str(self.densification_end_use).strip().lower() in yes
+        self.acedc_non_residential = str(self.acedc_non_residential).strip().lower() in yes
         # 'Renovation rate <year>' -> reference thermal renovation rate (all scenarios)
         self.renovation_rates = {int(m.group(1)): (float(v) / 100 if float(v) > 1 else float(v))
                                  for k, v in values.items()

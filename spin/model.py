@@ -7,15 +7,13 @@
 from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
-from .baseyear import BaseYear, get_base_year
 from .buildings import BuildingResult, project_appliances, project_buildings
 from .config import ModelError, Settings
-from .data import load_drivers
-from .cooling import load_cooling_inputs, project_cooling
-from .heating import load_heating_inputs, project_heating
+from .data import BaseYear, get_base_year, load_drivers
 from .export import sector_tables, write_outputs
-from .infrastructure import project_infrastructure
-from .scenarios import BASELINE, Scenario, load_scenarios
+from .heating_cooling import load_cooling_inputs, load_heating_inputs, project_cooling, project_heating
+from .infrastructure import load_parking_inputs, project_infrastructure, project_parking
+from .scenarios import Scenario, load_scenarios
 from .vehicles import VehicleResult, project_vehicles
 
 log = logging.getLogger(__name__)
@@ -29,6 +27,7 @@ class ScenarioResult:
     heating: object = None             # DataFrame: Year, Type_lv2, Renovation_status, Heating_system, GWh / MW
     cooling: object = None             # DataFrame: Year, Type_lv2, Renovation_status, Cooling_system, GWh / MW
     energy: object = None              # DataFrame: End_use_sector, Energy_carrier, Year, Value (GJ/FU/yr) - set by export
+    parking: object = None             # DataFrame: Year, Parking_type, New (m2/yr), Value (m2): private parking
     tables: dict = field(default_factory=dict)   # wide MISO-format tables per sector
 
 class Model:
@@ -42,6 +41,7 @@ class Model:
         self.drivers = load_drivers(self.settings)
         self.heating_inputs = load_heating_inputs(self.settings)
         self.cooling_inputs = load_cooling_inputs(self.settings)
+        self.parking_inputs = load_parking_inputs(self.settings)
         self._base = None
 
     def base_year(self) -> BaseYear:
@@ -55,14 +55,16 @@ class Model:
         log.info('Scenario: %s', sc.name)
 
         bld = project_buildings(sc.buildings, base.buildings, d.pop_smooth, s.end_year, s.renovated_share,
-                                s.non_renovatable)
+                                s.non_renovatable, s.densification_potential, s.densification_rate,
+                                s.baseline_densification)
         bld.appliances = project_appliances(sc.buildings, bld.annual, base.appliances, base.households)
         veh = project_vehicles(sc.mobility, d, s.base_year, s.end_year)
         infra = project_infrastructure(base.infrastructure, veh.vkm, veh.by_fuel, s.base_year, s.end_year,
-                                       s.station_floor)
+                                       s.station_floor, sc.mobility)
         heat = project_heating(bld.renovation, sc.heating, self.heating_inputs, s)
         cool = project_cooling(bld.renovation, self.cooling_inputs)
-        r = ScenarioResult(sc, bld, veh, infra, heat, cool)
+        park = project_parking(bld.new_floor_area, base.households, sc.mobility, self.parking_inputs, s.base_year)
+        r = ScenarioResult(sc, bld, veh, infra, heat, cool, parking=park)
         r.tables = sector_tables(r, s)
         return r
 

@@ -11,17 +11,14 @@ Scenario codes are used for all outputs (MISO2 folders, csv, summary, figures).
 """
 
 from __future__ import annotations
-import logging
 import re
 from dataclasses import dataclass, field
 import pandas as pd
 from .config import ModelError
-from .mappings import BUILDING_TYPES, HEATING_SYSTEMS
+from .mappings import BUILDING_TYPES, HEATING_SYSTEMS, RESIDENTIAL_TYPES
 
-log = logging.getLogger(__name__)
-
-BASELINE = 'sc_baseline'                 # code of the Baseline scenario (required)
-CODE = re.compile(r'[a-z][a-z0-9_]*')    # allowed codes: lower case letters, digits, underscores
+BASELINE = 'sc_baseline'
+CODE = re.compile(r'[a-z][a-z0-9_]*')
 
 #%% Phase-in
 
@@ -68,6 +65,42 @@ class BuildingParams:
     households_follow: str = 'floor area'
     renovation: dict | None = None      # {year: thermal renovation rate} (settings sheet), interpolated in between
     renovation_target: int | None = None   # year by which all renovatable historic stock is renovated
+    extended_sharing: Timed | None = None  # share of EXTENDED_SHARING_APPLIANCES shared
+    public_share: list = field(default_factory=list)    # [(Timed, types)]: public share of new construction in End Year
+    densification: list = field(default_factory=list)   # [(Timed, types)]: share of new construction as densification
+    unbuilt_land: list = field(default_factory=list)    # [(Timed, types)]: factor on new construction on unbuilt land
+    land_take_rest: str = 'densification'  # demand no longer built on unbuilt land: 'densification' or 'not built'
+
+    def _types_value(self, items, btype, year, share=True):
+        """Phase-in share (or factor) of the measures that cover this building type ([] = all types)."""
+        out = None
+        for t, types in items:
+            if types and btype not in types:
+                continue
+            v = phase_in_share(year, t.start, t.end, t.value) if share else phase_in_factor(year, t.start, t.end, t.value)
+            out = v if out is None else (max(out, v) if share else out * v)
+        return out
+
+    def densification_share(self, btype, year, baseline=0.0):
+        """Share of new construction of this type built as densification (roof extensions, additions, infill
+        on built land), 0 .. 1: the baseline share (settings sheet, all scenarios), moved linearly to the target of
+        a densification measure (never below the baseline share)."""
+        out = baseline
+        for t, types in self.densification:
+            if types and btype not in types:
+                continue
+            out = max(out, baseline + (t.value - baseline) * phase_in_share(year, t.start, t.end, 1.0))
+        return out
+
+    def unbuilt_land_factor(self, btype, year):
+        """Factor on new construction on unbuilt land (1 = unchanged, 0 = no net land take)."""
+        v = self._types_value(self.unbuilt_land, btype, year, share=False)
+        return 1.0 if v is None else v
+
+    def public_target(self, btype):
+        """(Timed) public housing share measure for this building type, or None (no types given = residential)."""
+        found = [t for t, types in self.public_share if btype in (types or RESIDENTIAL_TYPES)]
+        return found[-1] if found else None
 
     def renovation_rate(self, year):
         """Thermal renovation rate in a year: linear between the given years, constant outside."""
@@ -96,6 +129,21 @@ class MobilityParams:
     electrification: dict = field(default_factory=dict)
     occupancy: dict = field(default_factory=dict)   # vehicle type -> [Timed]: occupancy / load factor change (multiply)
     mileage: dict = field(default_factory=dict)     # vehicle type -> [Timed]: change of km per vehicle (multiply)
+    road_growth: list = field(default_factory=list)  # [Timed]: factor on the growth of the road network (0 = no new roads)
+    parking: list = field(default_factory=list)      # [Timed]: factor on the minimum parking requirement of new buildings
+
+    def parking_factor(self, btype, year):
+        """Factor on the minimum parking requirement for new buildings (1 = current rules, 0.5 = halved); all types."""
+        f = 1.0
+        for t in self.parking:
+            f = f * phase_in_factor(year, t.start, t.end, t.value)
+        return f
+
+    def road_growth_factor(self, year):
+        f = 1.0
+        for t in self.road_growth:
+            f = f * phase_in_factor(year, t.start, t.end, t.value)
+        return f
 
     def mileage_factor(self, vtype, year):
         f = 1.0
@@ -137,18 +185,6 @@ class Scenario:
     buildings: BuildingParams = field(default_factory=BuildingParams)
     mobility: MobilityParams = field(default_factory=MobilityParams)
     heating: HeatingParams = field(default_factory=HeatingParams)
-
-    @property
-    def sectors(self):
-        """Sectors this scenario changes compared to the Baseline: subset of {'buildings', 'mobility'}."""
-        out = set()
-        if self.buildings != BuildingParams(renovation=self.buildings.renovation):
-            out.add('buildings')
-        if self.mobility != MobilityParams():
-            out.add('mobility')
-        if self.heating != HeatingParams():
-            out.add('heating')
-        return out
 
 #%% Read excel
 
@@ -210,6 +246,27 @@ def _apply_building_row(r, p: BuildingParams, label):
     share = _num(r.get('Appliance Sharing'))
     if share:
         p.sharing = Timed(share, start, end)
+    ext = _num(r.get('Extended Appliance Sharing'))
+    if ext:
+        p.extended_sharing = Timed(ext, start, end)
+    for col, attr, lo, hi in (('Public Housing Share', 'public_share', 0, 1), ('Densification Share', 'densification', 0, 1),
+                              ('Unbuilt Land Factor', 'unbuilt_land', 0, None)):
+        v = _num(r.get(col))
+        if v is None:
+            continue
+        v = v / 100 if v > 1 and hi == 1 else v      # 40 means 40 %
+        if v < lo or (hi is not None and v > hi):
+            raise ModelError(f'{label}: {col} must be between {lo} and {hi}')
+        types = _list(r.get('Measure Building Types'))
+        bad = [t for t in types if t not in BUILDING_TYPES]
+        if bad:
+            raise ModelError(f'{label}: unknown building type(s) in Measure Building Types: {bad}')
+        getattr(p, attr).append((Timed(v, start, end), types))
+    rest = _text(r.get('Unbuilt Land Rest')).lower()
+    if rest:
+        if rest not in ('densification', 'not built'):
+            raise ModelError(f"{label}: Unbuilt Land Rest must be 'densification' or 'not built'")
+        p.land_take_rest = rest
     target = _num(r.get('Renovation Target Year'))
     if target is not None:
         p.renovation_target = int(target)
@@ -246,6 +303,16 @@ def _apply_mobility_row(r, p: MobilityParams, label):
             if v <= 0:
                 raise ModelError(f'{label}: {col} must be > 0')
             p.occupancy.setdefault(vtype, []).append(Timed(v, start, end))
+    g = _num(r.get('Road Network Growth'))
+    if g is not None and g != 1:
+        if g < 0:
+            raise ModelError(f'{label}: Road Network Growth must be >= 0')
+        p.road_growth.append(Timed(g, start, end))
+    pf = _num(r.get('Parking Requirement Factor'))
+    if pf is not None and pf != 1:
+        if pf < 0:
+            raise ModelError(f'{label}: Parking Requirement Factor must be >= 0')
+        p.parking.append(Timed(pf, start, end))
     for col, vtype in MILEAGE_COLUMNS.items():
         v = _num(r.get(col))
         if v is not None and v != 1:

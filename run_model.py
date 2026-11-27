@@ -4,12 +4,7 @@
 # File: Model runner
 """
 
-import sys
-sys.dont_write_bytecode = True
 from pathlib import Path
+from spin import run
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-from spin import run  # noqa: E402
-
-results = run(ROOT)
+results = run(Path(__file__).parent)

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 import logging
+import shutil
 from datetime import date
 from pathlib import Path
 import pandas as pd
@@ -14,7 +15,7 @@ from .config import Settings
 from .scenarios import BASELINE
 from .data import load_sources, require_columns
 from .energy import energy_sheets, load_energy_inputs, operational_energy
-from .mappings import (BUILD_TO_MISO, COOLING_TO_MISO, HEATING_TO_MISO, HHA_TO_MISO, INFRA_TO_MISO, INFRA_TO_TRAFFIC, MISO_AGGREGATE_GROUPS, POWERPLANT_TYPES, RENOVATION_SUFFIX, STOCK_DUMMY, VEHICLE_TO_TRAFFIC, VEH_TO_MISO, miso_cohort_sector)
+from .mappings import (BATTERY_SUFFIX, BATTERY_VEHICLES, PARKING_TO_MISO, BUILD_TO_MISO, COOLING_TO_MISO, DENSIFICATION, DENSIFICATION_SUFFIX, DENSIFICATION_TYPES, LPHA, PUBLIC_OWNERS, HEATING_TO_MISO, HHA_TO_MISO, INFRA_TO_MISO, INFRA_TO_TRAFFIC, MISO_AGGREGATE_GROUPS, POWERPLANT_TYPES, RENOVATION_SUFFIX, STOCK_DUMMY, VEHICLE_TO_TRAFFIC, VEH_TO_MISO, miso_cohort_sector)
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ SHEET_NAMES = {'values': ('values', 'value'), 'sources': ('sources', 'source'), 
 
 def find_existing(main: Path, kind: str) -> Path | None:
     """An existing MISO2 file of this kind to start from (keeps its Cover and other sheets)."""
-    for folder in (main / 'Scenarios' / BASELINE, main / 'Scenarios' / 'Baseline', main):
+    for folder in (main / 'Scenarios' / BASELINE, main):
         if not folder.exists():
             continue
         for p in sorted(folder.glob('*.xlsx')):
@@ -51,14 +52,25 @@ def wide(df: pd.DataFrame, key: str, unit: str, s: Settings) -> pd.DataFrame:
     t.insert(0, 'MISO2_country', s.region)
     return t.reset_index(drop=True)
 
-def building_end_use(btype, status):
-    """'R_SFH', 'Not renovated' -> 'build_r_sfh_unr'."""
-    return BUILD_TO_MISO.get(btype, btype) + RENOVATION_SUFFIX[status]
+def building_end_use(btype, status, development=None, split_densification=False):
+    """'R_SFH', 'Not renovated' -> 'build_r_sfh_unr'; densification -> 'build_r_apb_tr_d' if split_densification."""
+    name = BUILD_TO_MISO.get(btype, btype) + RENOVATION_SUFFIX[status]
+    return name + DENSIFICATION_SUFFIX if split_densification and development == DENSIFICATION else name
+
+def densification_end_uses():
+    """MISO2 end uses of densification: densified building types, built to new-building standard (_tr)."""
+    return sorted({building_end_use(t, 'New construction', DENSIFICATION, True) for t in DENSIFICATION_TYPES})
 
 def sector_tables(r, s: Settings) -> dict:
     # Buildings: floor area stock per year, split into _unr / _tr_his / _tr (see RENOVATION_SUFFIX)
     ren = r.buildings.renovation
-    bld = ren.assign(End_use_sector=[building_end_use(t, st) for t, st in zip(ren['Type_lv2'], ren['Renovation_status'])])
+    split = s.densification_end_use
+    bld = ren.assign(End_use_sector=[building_end_use(t, st, dv, split) for t, st, dv in
+                                     zip(ren['Type_lv2'], ren['Renovation_status'], ren['Development'])])
+    if split:     # same rows in every scenario
+        years = sorted(bld['Year'].unique())
+        bld = pd.concat([bld] + [pd.DataFrame({'End_use_sector': e, 'Year': years, 'Value': 0.0})
+                                 for e in densification_end_uses()], ignore_index=True)
     app = r.buildings.appliances.assign(End_use_sector=lambda d: d['Type_lv2'].map(HHA_TO_MISO).fillna(d['Type_lv2']))
     fuel = r.vehicles.by_fuel.copy()
     has_fuel = fuel['Type_lv2'].str.endswith(('_electric', '_fossil')) | (fuel['Fuel_type'] == 'NA')
@@ -72,6 +84,8 @@ def sector_tables(r, s: Settings) -> dict:
                                          Value=r.heating['Capacity']), 'End_use_sector', 'MW', s),
         'cooling': wide(r.cooling.assign(End_use_sector=r.cooling['Cooling_system'].map(COOLING_TO_MISO),
                                          Value=r.cooling['Capacity']), 'End_use_sector', 'MW', s),
+        'parking': wide(r.parking.assign(End_use_sector=r.parking['Parking_type'].map(PARKING_TO_MISO)),
+                        'End_use_sector', 'm2', s),
     }
 
 #%% Sources
@@ -91,6 +105,13 @@ def row_source(sector, end_use, src, s: Settings) -> str:
     traffic = src['traffic']
     if sector == 'buildings' and end_use.startswith('build_'):
         census = f'floor area stock {s.base_year}: Statistik Austria housing census (StatCube)'
+        if end_use.endswith(DENSIFICATION_SUFFIX):
+            return (f'New apartment floor area since {s.base_year + 1} by densification of built land in urban '
+                    f'centres (roof extensions, additions, infill; new-building standard): densification and '
+                    f'land-take measures (scenario_parameters, buildings sheet), limited by the densification '
+                    f'potential ({s.densification_potential:.0%} of the base-year apartment floor area in urban '
+                    f'centres, settings sheet); new construction = population growth x base-year floor area per '
+                    f'capita ({census})')
         if end_use.endswith('_tr_his'):
             return (f'Historic floor area stock, thermally renovated: {census}; renovation rates / target year '
                     f'from scenario_parameters (buildings sheet); incl. floor area added by conversions')
@@ -122,6 +143,11 @@ def row_source(sector, end_use, src, s: Settings) -> str:
                 '(Statistik Austria housing census, StatCube) x cooling demand per m2 derived from BMK 2024, '
                 'Umfassende Bewertung des Potenzials für eine effiziente Wärme- und Kälteversorgung (Table 3); '
                 'after 2050 with cooling degree days (ÖKS15); room air conditioners')
+    if sector == 'parking':
+        return (f'Private parking built with new buildings since {s.base_year + 1} (Stellplatzverpflichtung; existing '
+                'private parking not included): new floor area x minimum parking requirement (Wiener Garagengesetz '
+                '2008 for urban centres (large), NÖ Bautechnikverordnung 2014 elsewhere) x Parking Requirement Factor '
+                '(scenario_parameters) x m2 per space, split into surface / underground (data_parking_requirements.xlsx)')
     if sector == 'infrastructure':
         modes = INFRA_TO_TRAFFIC.get(end_use, [])
         return _join('Base-year area: GLOMIS',
@@ -141,6 +167,13 @@ def function_stock(tables: dict, s: Settings, src: dict, scenario: str):
     source = df.groupby('End_use_sector')['Source'].agg(lambda x: _join(*x))
     unit = df.groupby('End_use_sector')['Unit'].agg(lambda x: _join(*x))
     df = df.drop(columns=['Source', 'Unit']).groupby(['MISO2_country', 'End_use_sector'], as_index=False, sort=True).sum()
+    # traction batteries: one per battery-electric / hybrid vehicle, same stock, own end use (<vehicle>_battery)
+    bat = df[df['End_use_sector'].isin(BATTERY_VEHICLES)].copy()
+    for e in bat['End_use_sector']:
+        source[e + BATTERY_SUFFIX] = _join(f'Traction batteries: one per vehicle of {e}, same stock', source.get(e, ''))
+        unit[e + BATTERY_SUFFIX] = 'units'
+    bat['End_use_sector'] = bat['End_use_sector'] + BATTERY_SUFFIX
+    df = pd.concat([df, bat], ignore_index=True).sort_values('End_use_sector', ignore_index=True)
     unmapped = [e for e in df['End_use_sector'] if not e.startswith(('build_', 'hha_', 'veh_', 'infra_', 'heat_'))]
     if unmapped:
         log.warning('End uses without MISO2 name (exported as is): %s', unmapped)
@@ -155,7 +188,10 @@ def function_stock(tables: dict, s: Settings, src: dict, scenario: str):
                            **dict.fromkeys(years, float(mw.get(p, 0)) if pd.notna(mw.get(p, 0)) else 0.0)}
                           for p in POWERPLANT_TYPES])
     values = pd.concat([df, power], ignore_index=True)
-    for e, dummy in STOCK_DUMMY.items():          # MISO2 cannot take 0 for these end uses
+    dummies = dict(STOCK_DUMMY)
+    if s.densification_end_use:
+        dummies.update(dict.fromkeys(densification_end_uses(), min(STOCK_DUMMY.values())))
+    for e, dummy in dummies.items():              # MISO2 cannot take 0 for these end uses
         rows = values['End_use_sector'] == e
         values.loc[rows, years] = values.loc[rows, years].mask(values.loc[rows, years] == 0, dummy)
 
@@ -164,7 +200,7 @@ def function_stock(tables: dict, s: Settings, src: dict, scenario: str):
         source[p] = f"Installed capacity {s.base_year}, kept constant: {src['capacity'].get(p, 'n/a')}"
     for p in POWERPLANT_TYPES:
         unit[p] = 'MW'
-    for e, dummy in STOCK_DUMMY.items():
+    for e, dummy in dummies.items():
         source[e] = _join(source.get(e, ''), f'0 replaced by dummy value {dummy} (MISO2 cannot take 0)')
     sources = values.copy().astype(object)
     sources[years] = [[prefix + source.get(e, '')] * len(years) for e in values['End_use_sector']]
@@ -182,7 +218,7 @@ def cohort_shares(s: Settings) -> pd.DataFrame:
     cols = [c for c in df.columns if str(c).isdigit() and 1820 <= int(c) <= year]
     df = df.melt(id_vars=keys, value_vars=cols, var_name='cohort', value_name='value')
     df['cohort'] = df['cohort'].astype(int).clip(lower=1900)
-    # one share profile per sector (summed over materials etc., so each sector's shares add up to 1)
+    # one share profile per sector (summed over materials)
     df = df.groupby(['sector', 'cohort'], as_index=False)['value'].sum()
     last = df[df['cohort'] == year]
     df = pd.concat([df] + [last.assign(cohort=y) for y in range(year + 1, s.base_year + 1)], ignore_index=True)
@@ -195,7 +231,7 @@ def initialization(stock: pd.DataFrame, floor_area: pd.DataFrame, shares: pd.Dat
     """Base-year stock by end use and age cohort. Buildings: census construction years; everything else: MISO2 cohort shares of the matching MISO2 sector."""
     by = str(s.base_year)
     # Heating systems: base-year capacity spread evenly over the last <Heating system lifetime> years (settings)
-    heating = stock['End_use_sector'].isin(HEATING_TO_MISO.values())    # heating systems only (not heat_ac)
+    heating = stock['End_use_sector'].isin(HEATING_TO_MISO.values())
     heat = stock[heating][['MISO2_country', 'End_use_sector', by]]
     n = max(1, int(s.heating_lifetime))
     heat = pd.concat([heat.assign(cohort=y, **{by: heat[by] / n}) for y in range(s.base_year - n + 1, s.base_year + 1)],
@@ -312,16 +348,15 @@ def _column_widths(path: Path) -> dict:
                          re.findall(r'<col [^>]*min="(\d+)"[^>]*max="(\d+)"[^>]*width="([\d.]+)"', xml)]
     return out
 
-def write_large_miso_file(path: Path, sheets: dict, base: Path | None = None, cover_from_base: bool = False):
-    """Like write_miso_file, for large files: the Cover (and other non-data sheets) are copied from the existing
-    file or the base file cell by cell (values, formulas, styles, column widths) without loading the large data
-    sheets, and everything is written in streaming mode. Data sheets get frozen panes at the first year column."""
+def write_large_miso_file(path: Path, sheets: dict, base: Path | None = None):
+    """Like write_miso_file, for large files: the Cover and other sheets are copied cell by cell from the base
+    file (or the existing file) without loading the data sheets; written in streaming mode."""
     from copy import copy
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.utils import get_column_letter
     has_base = base is not None and base.exists()
-    source = base if cover_from_base and has_base else path if path.exists() else base if has_base else None
+    source = base if has_base else path if path.exists() else None
     widths = _column_widths(source) if source else {}
     wb = Workbook(write_only=True)
     done = set()
@@ -387,6 +422,14 @@ def write_outputs(results: dict, base, s: Settings) -> None:
     if stock_base is None or init_base is None:
         log.warning('No existing MISO2 file found in %s/Scenarios/sc_baseline/ or %s/: files of new scenarios '
                     'are created without Cover sheet', main, main)
+    # Scenario folders: keep sc_baseline (template for new files), remove all others, write the current scenarios
+    scen_dir = main / 'Scenarios'
+    if scen_dir.exists():
+        removed = [d.name for d in scen_dir.iterdir() if d.is_dir() and d.name != BASELINE]
+        for d in removed:
+            shutil.rmtree(scen_dir / d)
+        if removed:
+            log.info('Removed scenario folders before writing: %s', removed)
     long, energy_totals = [], []
     for name, r in results.items():
         for sector, table in r.tables.items():
@@ -395,20 +438,16 @@ def write_outputs(results: dict, base, s: Settings) -> None:
         stock = function_stock(r.tables, s, src, name)
         init = initialization(stock['values'], base.buildings, shares, s, r.buildings.new_floor_area)
         init = initialization_sheets(init, stock, s)
-        # One folder per scenario; files are updated in place, or created from an existing
-        # MISO2 file (Cover and other sheets kept)
         folder = main / 'Scenarios' / _safe(name)
         write_miso_file(folder / STOCK_FILE, stock, base=stock_base)
         write_miso_file(folder / INIT_FILE, init, base=init_base)
-        # Operational energy: MISO2 file = GJ per functional unit (MISO2 multiplies by the function stock);
-        # totals (GJ per FU x stock) go to results/operational_energy.csv
+        # operational energy: MISO2 file per functional unit, totals to results/operational_energy.csv
         values = stock['values']
         op = operational_energy(r, energy_inputs, list(values['End_use_sector']), s)
         units = values.set_index('End_use_sector')
         n = units.reindex(op['End_use_sector'])[[str(y) for y in range(s.base_year, s.end_year + 1)]]
         op['Stock'] = [n.iat[i, y - s.base_year] for i, y in enumerate(op['Year'])]
-        write_large_miso_file(folder / ENERGY_FILE, energy_sheets(op, s.region, s, name), base=energy_base,
-                              cover_from_base=True)
+        write_large_miso_file(folder / ENERGY_FILE, energy_sheets(op, s.region, s, name), base=energy_base)
         energy_totals.append(op.assign(Scenario=name, Total_PJ=op['Value'] * op['Stock'] / 1e6))
         r.energy = op
         log.info('Outputs written for %s', name)
@@ -424,6 +463,14 @@ def write_outputs(results: dict, base, s: Settings) -> None:
         out / 'results' / 'operational_energy.csv', index=False)
     write_summary(results, out / 'results' / 'summary.xlsx', energy)
 
+def _owner_share(own: pd.DataFrame, owners, col='New_construction') -> pd.Series:
+    """Share (%) of the given owners in residential new construction or stock per year."""
+    if own is None or not len(own):
+        return pd.Series(dtype=float)
+    res = own[own['Type_lv2'].str.startswith('R_')]
+    total = res.groupby('Year')[col].sum()
+    return (res[res['Ownership'].isin(owners)].groupby('Year')[col].sum() / total * 100).where(total > 0)
+
 def write_summary(results: dict, path: Path, energy: pd.DataFrame | None = None):
     def stack(get):
         return pd.concat([get(r).assign(Scenario=n) for n, r in results.items()], ignore_index=True)
@@ -436,6 +483,15 @@ def write_summary(results: dict, path: Path, energy: pd.DataFrame | None = None)
                   ('Historic stock, not renovated', 'million m2'): a['Not_Renovated_Stock'] / 1e6,
                   ('Historic stock, thermally renovated', 'million m2'): a['Renovated_Stock'] / 1e6,
                   ('New construction stock', 'million m2'): a['New_Construction_Stock'] / 1e6,
+                  ('New construction on unbuilt land, cumulative', 'million m2'): a['New_Unbuilt_Land'].cumsum() / 1e6,
+                  ('New construction by densification, cumulative', 'million m2'): a['New_Densification'].cumsum() / 1e6,
+                  ('Floor area demand not built (land-take limit), cumulative', 'million m2'): a['Not_Built'].cumsum() / 1e6,
+                  ('Densification potential left', 'million m2'): a['Densification_Potential_Left'] / 1e6,
+                  ('Public share of new residential construction (incl. limited-profit)', '%'):
+                      _owner_share(r.buildings.ownership, PUBLIC_OWNERS),
+                  ('Public share of residential floor area stock (incl. limited-profit)', '%'):
+                      _owner_share(r.buildings.ownership, PUBLIC_OWNERS, 'Stock'),
+                  ('Limited-profit share of new residential construction', '%'): _owner_share(r.buildings.ownership, [LPHA]),
                   ('Thermally renovated share of historic stock', '%'):
                       a['Renovated_Stock'] / (a['Renovated_Stock'] + a['Not_Renovated_Stock']) * 100,
                   ('Thermally renovated share of total stock (incl. new)', '%'):
@@ -454,7 +510,11 @@ def write_summary(results: dict, path: Path, energy: pd.DataFrame | None = None)
                   ('Vehicles', 'million units'): r.vehicles.vehicles.groupby('Year')['Value'].sum() / 1e6,
                   ('Electric vehicles', 'million units'):
                       r.vehicles.by_fuel.query("Fuel_type == 'Electric'").groupby('Year')['Value'].sum() / 1e6,
-                  ('Infrastructure area', 'million m2'): r.infrastructure.groupby('Year')['Value'].sum() / 1e6}
+                  ('Infrastructure area', 'million m2'): r.infrastructure.groupby('Year')['Value'].sum() / 1e6,
+                  ('Private parking built with new buildings (surface)', 'million m2'):
+                      r.parking[r.parking['Parking_type'] == 'Surface'].set_index('Year')['Value'] / 1e6,
+                  ('Private parking built with new buildings (underground)', 'million m2'):
+                      r.parking[r.parking['Parking_type'] == 'Underground'].set_index('Year')['Value'] / 1e6}
         for (label, unit), v in series.items():
             key.append({'Scenario': n, 'Indicator': label, 'Unit': unit,
                         **{str(y): v.get(y) for y in (2024, 2030, 2040, 2050, 2060, 2100)}})
@@ -467,7 +527,7 @@ def write_summary(results: dict, path: Path, energy: pd.DataFrame | None = None)
         'Key figures': pd.DataFrame(key),
         'Buildings': stack(lambda r: r.buildings.annual),
         'Building renovation': stack(lambda r: r.buildings.renovation.groupby(
-            ['Year', 'Type_lv2', 'Renovation_status'], as_index=False)['Value'].sum()),
+            ['Year', 'Type_lv2', 'Renovation_status', 'Development'], as_index=False)['Value'].sum()),
         'Heating': stack(lambda r: r.heating.groupby(['Year', 'Heating_system'], as_index=False)[
             ['Space_heating', 'Hot_water', 'Useful_heat', 'Final_energy', 'Ambient_heat', 'Capacity']].sum().rename(columns={
             'Space_heating': 'Space_heating_GWh', 'Hot_water': 'Hot_water_GWh', 'Useful_heat': 'Useful_heat_GWh', 'Final_energy': 'Final_energy_GWh', 'Ambient_heat': 'Ambient_heat_GWh',
@@ -478,10 +538,13 @@ def write_summary(results: dict, path: Path, energy: pd.DataFrame | None = None)
         'Operational energy': (energy.assign(Group=energy['End_use_sector'].str.split('_').str[0])
                                .groupby(['Scenario', 'Year', 'Group', 'Energy_carrier'], as_index=False)['Total_PJ'].sum()
                                if energy is not None else pd.DataFrame()),
+        'Ownership': stack(lambda r: r.buildings.ownership.rename(columns={'New_construction': 'New_construction_m2',
+                                                                            'Stock': 'Stock_m2'})),
         'Appliances': stack(lambda r: r.buildings.appliances),
         'Traffic': traffic,
         'Vehicles by fuel': stack(lambda r: r.vehicles.by_fuel),
         'Infrastructure': stack(lambda r: r.infrastructure),
+        'Private parking': stack(lambda r: r.parking.rename(columns={'New': 'New_m2', 'Value': 'Stock_m2'})),
     }
     with pd.ExcelWriter(path, engine='openpyxl') as xw:
         for name, df in sheets.items():

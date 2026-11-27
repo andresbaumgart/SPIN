@@ -8,11 +8,8 @@
    elasticity estimated from history; cycling and walking follow population.
    Demand reduction scales all modes.
 2. Modal shift: car pkm -> rail / subway-tram, road tkm -> rail tkm.
-3. Vehicle-km = traffic (pkm or tkm) / occupancy (pkm per vkm) or load factor (tkm per vkm),
-   data_vehicle_occupancy.xlsx x occupancy measures. Vehicles grow with their vehicle-km, starting from
-   the latest observed fleet: vehicles(t) = fleet(y0) x vkm(t) / vkm(y0) / mileage factor(t)
-   (km per vehicle constant unless a mileage measure changes it). With constant occupancy and mileage this
-   equals growth with traffic. Vehicle-km per traffic mode also drive the infrastructure.
+3. Vehicle-km = traffic / occupancy or load factor (x occupancy measures). Vehicles grow with their
+   vehicle-km from the latest observed fleet: fleet(y0) x vkm(t) / vkm(y0) / mileage factor(t).
 4. Fleet split by fuel with base-year shares; electrification moves fossil and
    hybrid shares to electric.
 """
@@ -40,7 +37,8 @@ def gdp_elasticity(hist: pd.Series, gdp: pd.Series, pop: pd.Series) -> float:
     """Slope of log(traffic per capita) on log(GDP per capita)."""
     if len(hist) < 3:
         return DEFAULT_ELASTICITY
-    nearest = lambda s, y: s.get(y, s.iloc[np.abs(s.index - y).argmin()])  # noqa: E731
+    def nearest(s, y):
+        return s.get(y, s.iloc[np.abs(s.index - y).argmin()])
     g = np.array([nearest(gdp, y) for y in hist.index])
     p = np.array([nearest(pop, y) for y in hist.index])
     try:
